@@ -623,7 +623,14 @@ def _shuffle_off(client: SpotifyClient, device_id: str) -> bool:
         raise
 
 
-def start_playback(client: SpotifyClient, playlist_id: str) -> None:
+def _now_playing_uri(client: SpotifyClient) -> str | None:
+    state = client.request("GET", "/me/player")
+    if not state:
+        return None
+    return (state.get("item") or {}).get("uri")
+
+
+def start_playback(client: SpotifyClient, playlist_id: str, first_uri: str | None = None) -> None:
     devices = (client.devices() or {}).get("devices") or []
     usable = [d for d in devices if d.get("id") and not d.get("is_restricted")]
     if not usable:
@@ -640,11 +647,35 @@ def start_playback(client: SpotifyClient, playlist_id: str) -> None:
         client.transfer_playback(target["id"])
         time.sleep(0.5)
 
+    context = f"spotify:playlist:{playlist_id}"
+
+    # The player can serve a cached copy of a playlist that was just replaced.
+    # Give Spotify a moment, start it, then verify the first track and retry.
+    time.sleep(0.8)
+
     # Spotify may reset shuffle when a new context starts, and Player API calls
     # have no guaranteed ordering. Turn it off before, then re-assert after.
     shuffle_ok = _shuffle_off(client, target["id"])
-    client.play_context(target["id"], f"spotify:playlist:{playlist_id}")
-    time.sleep(0.3)
+    client.play_context(target["id"], context)
+    time.sleep(1.0)
+
+    if first_uri:
+        matched = False
+        for attempt in range(3):
+            if _now_playing_uri(client) == first_uri:
+                matched = True
+                break
+            if attempt < 2:
+                time.sleep(0.8)
+                client.play_context(target["id"], context)
+                time.sleep(0.8)
+        if not matched:
+            print(
+                "Warning: Spotify is playing a stale snapshot of the playlist. "
+                "Pause/play once in the app, or rerun with --play.",
+                file=sys.stderr,
+            )
+
     shuffle_ok = _shuffle_off(client, target["id"]) or shuffle_ok
 
     if not shuffle_ok:
@@ -774,7 +805,7 @@ def main(argv: list[str] | None = None) -> int:
         print(url)
 
         if args.play:
-            start_playback(client, playlist["id"])
+            start_playback(client, playlist["id"], uris[0])
 
         return 0
 
