@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-discography - build a private, newest-first Spotify discography playlist.
+discography - build a newest-first Spotify discography playlist.
 
 Uses Spotify's current (post-Feb-2026) Web API routes directly:
   * GET  /search                          (limit max 10)
@@ -54,6 +54,7 @@ SCOPES = " ".join(
     [
         "playlist-read-private",
         "playlist-modify-private",
+        "playlist-modify-public",
         "user-read-playback-state",
         "user-modify-playback-state",
     ]
@@ -408,12 +409,23 @@ class SpotifyClient:
             expected=(200, 204),
         )
 
+    def set_shuffle(self, device_id: str, enabled: bool) -> None:
+        self.request(
+            "PUT",
+            "/me/player/shuffle",
+            params={
+                "state": "true" if enabled else "false",
+                "device_id": device_id,
+            },
+            expected=(200, 204),
+        )
+
     def play_context(self, device_id: str, context_uri: str) -> None:
         self.request(
             "PUT",
             "/me/player/play",
             params={"device_id": device_id},
-            body={"context_uri": context_uri},
+            body={"context_uri": context_uri, "offset": {"position": 0}},
             expected=(200, 204),
         )
 
@@ -600,6 +612,17 @@ def collect_tracks(
     return uris, per_release
 
 
+def _shuffle_off(client: SpotifyClient, device_id: str) -> bool:
+    """Turn shuffle off; return False only for device/state errors we can ignore."""
+    try:
+        client.set_shuffle(device_id, False)
+        return True
+    except SpotifyAPIError as exc:
+        if exc.status in (403, 404):
+            return False
+        raise
+
+
 def start_playback(client: SpotifyClient, playlist_id: str) -> None:
     devices = (client.devices() or {}).get("devices") or []
     usable = [d for d in devices if d.get("id") and not d.get("is_restricted")]
@@ -617,8 +640,20 @@ def start_playback(client: SpotifyClient, playlist_id: str) -> None:
         client.transfer_playback(target["id"])
         time.sleep(0.5)
 
+    # Spotify may reset shuffle when a new context starts, and Player API calls
+    # have no guaranteed ordering. Turn it off before, then re-assert after.
+    shuffle_ok = _shuffle_off(client, target["id"])
     client.play_context(target["id"], f"spotify:playlist:{playlist_id}")
-    print(f'Playing on {target.get("name")} ({target.get("type")}).')
+    time.sleep(0.3)
+    shuffle_ok = _shuffle_off(client, target["id"]) or shuffle_ok
+
+    if not shuffle_ok:
+        print(
+            "Warning: could not turn shuffle off; playback may be shuffled. "
+            "Turn shuffle off in the Spotify app, then rerun with --play.",
+            file=sys.stderr,
+        )
+    print(f'Playing on {target.get("name")} ({target.get("type")}), shuffle off.')
 
 
 # --------------------------------------------------------------------------
@@ -629,7 +664,7 @@ def start_playback(client: SpotifyClient, playlist_id: str) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="discography",
-        description="Build a private, newest-first Spotify playlist of an artist's discography.",
+        description="Build a Spotify playlist of an artist's full discography, newest first.",
     )
     parser.add_argument(
         "artist",
@@ -645,7 +680,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--play",
         action="store_true",
-        help="Start playback on the active Spotify desktop device after updating",
+        help="Start playback on the active Spotify desktop device after updating (shuffle off, from the top)",
     )
     parser.add_argument(
         "--dry-run",
@@ -723,15 +758,9 @@ def main(argv: list[str] | None = None) -> int:
 
         playlist = client.find_playlist(args.playlist, me["id"])
         if playlist:
-            if playlist.get("public") is True:
-                raise UserError(
-                    f'Playlist "{args.playlist}" is public, but this tool only requests '
-                    "the private-playlist scope. Make it private in Spotify, or pass "
-                    "--playlist with a different name."
-                )
             print(f'Updating playlist "{args.playlist}" ({playlist["id"]})...', file=sys.stderr)
         else:
-            print(f'Creating private playlist "{args.playlist}"...', file=sys.stderr)
+            print(f'Creating playlist "{args.playlist}"...', file=sys.stderr)
             playlist = client.create_playlist(args.playlist, description)
 
         client.replace_playlist_items(playlist["id"], uris)
